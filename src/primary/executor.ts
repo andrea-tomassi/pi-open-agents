@@ -12,7 +12,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { Model } from "@earendil-works/pi-ai";
 import type { AgentDefinition, ModelRef, PermissionRule } from "../types.ts";
 import { parsePermissionRules } from "../permission/parser.ts";
-import { getDisabledTools } from "../permission/evaluator.ts";
+import { getDisabledTools, matchPermissionKey, toolToPermission } from "../permission/evaluator.ts";
 import { spawnableAgents } from "../discovery/loader.ts";
 
 // ─── Model Resolution ────────────────────────────────────────────────────────
@@ -76,7 +76,7 @@ function applyThinking(agent: AgentDefinition, pi: ExtensionAPI): void {
  * Logic:
  * 1. If agent has permission rules → filter via permission engine
  * 2. Else if agent has tools whitelist → filter to only those
- * 3. Otherwise → all tools active
+ * 3. Otherwise → all non-deferred tools active (deferred tools stay deferred)
  *
  * Filtering covers ALL registered tool sources (builtin, extension, MCP,
  * SDK): a restricted profile can hide extension tools (web, LSP, …) from
@@ -89,8 +89,12 @@ function applyThinking(agent: AgentDefinition, pi: ExtensionAPI): void {
  */
 export function computeActiveTools(
   agent: AgentDefinition,
-  allTools: Array<{ name: string }>,
+  allTools: Array<{ name: string; exposure?: string }>,
+  currentActive?: ReadonlySet<string>,
 ): string[] {
+  const isDeferred = (t: { exposure?: string }) => t.exposure === "deferred";
+  const wasActive = (name: string) => currentActive?.has(name) ?? false;
+
   // Case 1: Permission-based filtering (all sources)
   if (agent.permission) {
     const rules = parsePermissionRules(agent.permission);
@@ -98,7 +102,21 @@ export function computeActiveTools(
       allTools.map((t) => t.name),
       rules,
     );
-    return allTools.filter((t) => !disabled.has(t.name)).map((t) => t.name);
+    // A deferred tool stays deferred under a wildcard allow: activating it
+    // would put its full definition in every request. Only an allow rule
+    // naming its permission category (key other than "*") counts as a
+    // deliberate activation; already-active deferred tools stay active.
+    const explicitlyAllowed = (name: string) =>
+      rules.some(
+        (r) =>
+          r.action === "allow" &&
+          r.permission !== "*" &&
+          matchPermissionKey(r.permission, toolToPermission(name)),
+      );
+    return allTools
+      .filter((t) => !disabled.has(t.name))
+      .filter((t) => !isDeferred(t) || wasActive(t.name) || explicitlyAllowed(t.name))
+      .map((t) => t.name);
   }
 
   // Case 2: Simple tools whitelist (all sources)
@@ -109,12 +127,16 @@ export function computeActiveTools(
       .map((t) => t.name);
   }
 
-  // Case 3: No restrictions — keep all tools
-  return allTools.map((t) => t.name);
+  // Case 3: No restrictions — keep all non-deferred tools. Deferred tools
+  // stay deferred (reachable via tool search) instead of being activated
+  // wholesale; ones the user already loaded stay loaded.
+  return allTools.filter((t) => !isDeferred(t) || wasActive(t.name)).map((t) => t.name);
 }
 
 function applyTools(agent: AgentDefinition, pi: ExtensionAPI): string[] {
-  const active = computeActiveTools(agent, pi.getAllTools());
+  const getActive = (pi as { getActiveTools?: () => string[] }).getActiveTools;
+  const currentActive = new Set(typeof getActive === "function" ? getActive.call(pi) : []);
+  const active = computeActiveTools(agent, pi.getAllTools(), currentActive);
   pi.setActiveTools(active);
   return active;
 }

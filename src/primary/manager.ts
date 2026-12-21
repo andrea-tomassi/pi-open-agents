@@ -80,7 +80,12 @@ export class AgentManager {
       this.originalState = {
         model: ctx.model,
         thinkingLevel: pi.getThinkingLevel() as ThinkingLevel,
-        toolNames: pi.getAllTools().map((t) => t.name),
+        toolNames: (() => {
+          const getActive = (pi as { getActiveTools?: () => string[] }).getActiveTools;
+          return typeof getActive === "function"
+            ? getActive.call(pi)
+            : pi.getAllTools().map((t) => t.name);
+        })(),
       };
     }
 
@@ -106,10 +111,9 @@ export class AgentManager {
       pi.setThinkingLevel(this.originalState.thinkingLevel as any);
       // Restore tools
       pi.setActiveTools(this.originalState.toolNames);
-    } else {
-      // No snapshot — just restore all tools
-      pi.setActiveTools(pi.getAllTools().map((t) => t.name));
     }
+    // No snapshot: leave the current tool set untouched rather than
+    // activating every registered tool (deferred ones included).
 
     this.activeName = undefined;
     this.active = undefined;
